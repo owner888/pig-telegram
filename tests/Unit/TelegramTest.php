@@ -6,6 +6,8 @@ namespace PigTelegram\Test\Unit;
 
 use PHPUnit\Framework\TestCase;
 use Pig\Ai\Http\HttpClient;
+use Pig\Async\AbortController;
+use Pig\Async\AbortError;
 use Pig\Async\Async;
 use Pig\Async\Loop;
 use Pig\CodingAgent\Extensions\ExtensionLoader;
@@ -140,6 +142,67 @@ final class TelegramTest extends TestCase
         $this->expectExceptionMessage('Telegram sendMessage: Bad Request: chat not found');
 
         Async::run(static fn () => $telegram->sendText('hi'));
+    }
+
+    /** @param \Closure(string): mixed $send given the path of a throwaway APK */
+    private static function withApk(\Closure $send): mixed
+    {
+        $apk = sys_get_temp_dir() . '/pig-telegram-' . bin2hex(random_bytes(3)) . '.apk';
+        file_put_contents($apk, 'PK');
+
+        try {
+            return $send($apk);
+        } finally {
+            unlink($apk);
+        }
+    }
+
+    public function testADocumentWithNoAnswerIsSaidToBeMaybeOnItsWay(): void
+    {
+        // The server takes the request and never answers: what a long upload looks like from here.
+        $url = $this->server->start([], closeAfter: false);
+        $telegram = new Telegram(new HttpClient(0.3), $url, '123:abc', '-100777');
+
+        try {
+            self::withApk(static fn (string $apk) => Async::run(static fn () => $telegram->sendFile($apk)));
+            $this->fail('no answer is not success');
+        } catch (RuntimeException $error) {
+            $this->assertStringContainsString('may yet appear in the chat: do not send it again', $error->getMessage());
+            $this->assertNotNull($error->getPrevious());
+        }
+    }
+
+    public function testAStoppedDocumentStaysAnAbortAndSaysTheSame(): void
+    {
+        $url = $this->server->start([], closeAfter: false);
+        $telegram = new Telegram(new HttpClient(5.0), $url, '123:abc', '-100777');
+        $controller = new AbortController();
+
+        try {
+            self::withApk(static fn (string $apk) => Async::run(static function () use ($telegram, $apk, $controller) {
+                Loop::get()->delay(0.2, static fn () => $controller->abort());
+
+                return $telegram->sendFile($apk, '', $controller->signal);
+            }));
+            $this->fail('an abort is not success');
+        } catch (AbortError $error) {
+            $this->assertStringContainsString('do not send it again', $error->getMessage());
+        }
+    }
+
+    public function testAServerThatIsNotRunningGotNothingAndSaysSo(): void
+    {
+        $socket = stream_socket_server('tcp://127.0.0.1:0');
+        $address = (string) stream_socket_get_name($socket, false);
+        fclose($socket);
+        $telegram = new Telegram(new HttpClient(1.0), "http://{$address}/", '123:abc', '-100777');
+
+        try {
+            self::withApk(static fn (string $apk) => Async::run(static fn () => $telegram->sendFile($apk)));
+            $this->fail('a refused connection is not success');
+        } catch (RuntimeException $error) {
+            $this->assertStringStartsWith('Cannot connect', $error->getMessage());
+        }
     }
 
     public function testTheExtensionRegistersItsTool(): void

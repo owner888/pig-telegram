@@ -46,6 +46,8 @@ The public `api.telegram.org` takes files up to 50 MB. A local Bot API server in
 
 There is no confirmation: the chat is fixed in settings, and it is the only place the tool sends to.
 
+The server answers a file only once Telegram has all of it, so the tool waits up to an hour. A file that gets no answer in that time, or that you stop, may still be uploading and turn up in the chat later; the tool says so, and the model does not send it again. Telegram does not resume an interrupted upload: a file that failed is sent again from the start.
+
 ## Development
 
 The tests run against a pig checkout:
