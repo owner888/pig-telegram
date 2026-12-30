@@ -10,7 +10,10 @@ use Pig\Async\AbortController;
 use Pig\Async\AbortError;
 use Pig\Async\Async;
 use Pig\Async\Loop;
+use Pig\CodingAgent\Extensions\ExtensionApi;
+use Pig\CodingAgent\Extensions\ExtensionContext;
 use Pig\CodingAgent\Extensions\ExtensionLoader;
+use Pig\CodingAgent\Settings;
 use Pig\Test\CannedServer;
 use PigTelegram\Telegram;
 use RuntimeException;
@@ -35,15 +38,18 @@ final class TelegramTest extends TestCase
     /** @param list<array<string, mixed>> $answers one Bot API answer per request */
     private function telegram(array $answers): Telegram
     {
+        return new Telegram(new HttpClient(5.0), $this->endpoint($answers), '123:abc', '-100777');
+    }
+
+    private function endpoint(array $answers): string
+    {
         $replies = array_map(static function (array $answer): array {
             $body = (string) json_encode($answer);
 
             return ["HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " . strlen($body) . "\r\nconnection: close\r\n\r\n" . $body];
         }, $answers);
 
-        $url = $this->server->startSequence($replies);
-
-        return new Telegram(new HttpClient(5.0), $url, '123:abc', '-100777');
+        return $this->server->startSequence($replies);
     }
 
     /** @return list<array<string, mixed>> every request body the server got, in order */
@@ -205,14 +211,166 @@ final class TelegramTest extends TestCase
         }
     }
 
-    public function testTheExtensionRegistersItsTool(): void
+    public function testChangesAreSingleFixedChatRequestsWithVerifiedReplies(): void
+    {
+        $message = ['ok' => true, 'result' => ['message_id' => 42]];
+        $url = $this->endpoint([$message, $message, $message, $message, $message, ['ok' => true, 'result' => true]]);
+        ExtensionApi::useSettings(Settings::inMemory(['telegram' => [
+            'chatId' => '-100777', 'botToken' => '123:abc', 'apiUrl' => $url,
+        ]]));
+        try {
+            $tools = $this->tools();
+            self::withApk(function (string $apk) use ($tools): void {
+                $ctx = new ExtensionContext(dirname($apk));
+                $signal = (new AbortController())->signal;
+                $target = ['message_id' => 42];
+                $runs = [
+                    ['telegram_send', ['file' => basename($apk), 'text' => 'first']],
+                    ['telegram_edit', $target + ['text' => '新消息']],
+                    ['telegram_edit', $target + ['caption' => '版本说明']],
+                    ['telegram_edit', $target + ['caption' => '']],
+                    ['telegram_replace', $target + ['file' => basename($apk), 'caption' => 'v2']],
+                    ['telegram_delete', $target],
+                ];
+                foreach ($runs as [$name, $params]) {
+                    $result = Async::run(static fn () => ($tools[$name]->execute)('test', $params, $signal, null, $ctx));
+                    $this->assertSame(['messageIds' => [42]], $result->details);
+                    $this->assertStringContainsString('42', $result->content[0]->text);
+                }
+
+                preg_match_all('~POST /bot123:abc/(\w+) ~', $this->server->received(), $matches);
+                $this->assertSame(['sendDocument', 'editMessageText', 'editMessageCaption', 'editMessageCaption',
+                    'editMessageMedia', 'deleteMessage'], $matches[1]);
+                $base = ['chat_id' => '-100777'] + $target;
+                $file = 'file://' . realpath($apk);
+                $this->assertSame([
+                    ['chat_id' => '-100777', 'document' => $file, 'caption' => 'first'],
+                    $base + ['text' => '新消息'],
+                    $base + ['caption' => '版本说明'],
+                    $base + ['caption' => ''],
+                    $base + ['media' => ['type' => 'document', 'media' => $file, 'caption' => 'v2']],
+                    $base,
+                ], $this->requests());
+            });
+        } finally {
+            ExtensionApi::useSettings(null);
+        }
+    }
+
+    public function testRejectsNonLocalBotServerBeforeChangingMessages(): void
+    {
+        ExtensionApi::useSettings(Settings::inMemory(['telegram' => [
+            'chatId' => '-100777', 'botToken' => '123:abc', 'apiUrl' => 'http://127.0.0.1:8081@other.invalid',
+        ]]));
+        try {
+            $edit = $this->tools()['telegram_edit'];
+            $this->expectException(RuntimeException::class);
+            $this->expectExceptionMessage('local Bot API server');
+            ($edit->execute)('test', ['message_id' => 42, 'text' => 'new'], null, null, new ExtensionContext(__DIR__));
+        } finally {
+            ExtensionApi::useSettings(null);
+        }
+    }
+
+    public function testMaximumTextEditIsNotSplitLikeASend(): void
+    {
+        $client = $this->telegram([['ok' => true, 'result' => ['message_id' => 42]]]);
+        $text = str_repeat('新', 4096);
+        $this->assertSame(42, Async::run(static fn () => $client->editText(42, $text)));
+        $this->assertSame($text, $this->server->receivedJson()['text']);
+        $this->assertSame(1, $this->server->connections());
+    }
+
+    public function testInvalidEditsFailBeforeAnyRequest(): void
+    {
+        $client = new Telegram(new HttpClient(1.0), 'http://127.0.0.1:9/', '123:abc', '-100777');
+        foreach ([
+            'positive' => static fn () => $client->deleteMessage(0),
+            'nonblank' => static fn () => $client->editText(1, '  '),
+            '4096' => static fn () => $client->editText(1, str_repeat('文', 4097)),
+            '1024' => static fn () => $client->editCaption(1, str_repeat('文', 1025)),
+            'No such file' => static fn () => $client->replaceFile(1, '/nonexistent/app.apk', ''),
+        ] as $reason => $action) {
+            try {
+                $action();
+                $this->fail('Invalid edit accepted');
+            } catch (RuntimeException $e) {
+                $this->assertStringContainsString((string) $reason, $e->getMessage());
+            }
+        }
+
+        $edit = $this->tools()['telegram_edit'];
+        foreach ([[], ['text' => 'a', 'caption' => 'b']] as $args) {
+            try {
+                ($edit->execute)('test', ['message_id' => 1] + $args, null, null, new ExtensionContext(__DIR__));
+                $this->fail('Ambiguous edit accepted');
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('exactly one', $e->getMessage());
+            }
+        }
+    }
+
+    public function testChangeNeedsExactConfirmationAndNeverFallsBackToSending(): void
+    {
+        $client = $this->telegram([
+            ['ok' => true, 'result' => ['message_id' => 43]],
+            ['ok' => true, 'result' => false],
+            ['ok' => false, 'description' => 'message cannot be edited'],
+        ]);
+        foreach ([
+            'requested message ID' => static fn () => $client->editText(42, 'new'),
+            'deletion not confirmed' => static fn () => $client->deleteMessage(42),
+            'cannot be edited' => static fn () => $client->editCaption(42, 'new'),
+        ] as $reason => $change) {
+            try {
+                Async::run($change);
+                $this->fail('Unconfirmed change accepted');
+            } catch (RuntimeException $e) {
+                $this->assertStringContainsString($reason, $e->getMessage());
+            }
+        }
+        $this->assertCount(3, $this->requests());
+        $this->assertStringNotContainsString('/send', $this->server->received());
+    }
+
+    public function testUnansweredReplacementIsNotRetried(): void
+    {
+        $url = $this->server->start([], closeAfter: false);
+        $client = new Telegram(new HttpClient(0.3), $url, '123:abc', '-100777');
+
+        try {
+            self::withApk(static fn ($apk) => Async::run(static fn () => $client->replaceFile(42, $apk, 'new')));
+            $this->fail('Timeout accepted as success');
+        } catch (RuntimeException $error) {
+            $this->assertStringContainsString('Check the chat before retrying', $error->getMessage());
+            $this->assertSame(1, substr_count($this->server->received(), 'POST '));
+        }
+    }
+
+    private function tools(): array
     {
         $root = dirname(__DIR__, 2);
-        [$loaded, $errors] = ExtensionLoader::load($root, cliPaths: [$root . '/extensions/pig-telegram.php']);
+        [$loaded, $errors] = ExtensionLoader::load($root, cliPaths: [$root . '/extensions/pig-telegram.php'], discover: false);
 
         $this->assertSame([], $errors);
         $extension = array_values(array_filter($loaded, static fn ($e): bool => $e->name === 'pig-telegram'))[0] ?? null;
         $this->assertNotNull($extension);
-        $this->assertSame(['telegram_send'], array_map(static fn ($tool): string => $tool->name, $extension->api->tools()));
+        $tools = $extension->api->tools();
+
+        return array_column($tools, null, 'name');
+    }
+
+    public function testTheExtensionRegistersOnlyFixedChatTools(): void
+    {
+        $tools = $this->tools();
+        $this->assertSame(['telegram_send', 'telegram_edit', 'telegram_replace', 'telegram_delete'], array_keys($tools));
+        foreach ($tools as $name => $tool) {
+            $this->assertArrayNotHasKey('chat_id', $tool->parameters['properties']);
+            if ($name !== 'telegram_send') {
+                $this->assertTrue($tool->annotations['destructiveHint']);
+                $this->assertContains('message_id', $tool->parameters['required']);
+            }
+        }
+        $this->assertContains('caption', $tools['telegram_replace']->parameters['required']);
     }
 }

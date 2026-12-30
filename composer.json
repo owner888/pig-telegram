@@ -1,6 +1,6 @@
 {
     "name": "owner888/pig-telegram",
-    "description": "Telegram for the pig coding agent: send messages and files up to 2 GB to a fixed chat through a local Telegram Bot API server, in pure PHP.",
+    "description": "Telegram for the pig coding agent: send files up to 2 GB, edit and delete messages in a fixed chat, and optionally read a single-owner inbox via a local Bot API server.",
     "type": "library",
     "license": "MIT",
     "keywords": ["pig", "pig-package", "telegram", "telegram-bot", "coding-agent"],
@@ -8,7 +8,8 @@
         {"name": "the developer"}
     ],
     "require": {
-        "php": ">=8.3"
+        "php": ">=8.3",
+        "ext-mbstring": "*"
     },
     "autoload": {
         "psr-4": {

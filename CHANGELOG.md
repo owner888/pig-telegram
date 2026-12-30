@@ -4,6 +4,22 @@ What changed, newest first, in pig's format: `## [x.y.z] - YYYY-MM-DD`, then onl
 have entries (`### New Features`, `### Added`, `### Changed`, `### Fixed`). Notes under
 `## Unreleased` belong to no version yet; the version itself lives in the git tag.
 
+## [0.2.0] - 2026-12-30
+
+### New Features
+
+- Optional single-owner private inbox for an existing update receiver: inspect forwarded messages with `telegram_inbox` and fetch local attachment copies with `telegram_download`.
+
+- Edit text or a document caption with `telegram_edit`, change a document in place with `telegram_replace`, or delete a single message with `telegram_delete`.
+
+### Changed
+
+- Show message IDs in send results and require a loopback Bot API URL.
+
+### Fixed
+
+- Use the current pig tool callback argument order for `telegram_send`.
+
 ## [0.1.0] - 2026-11-22
 
 ### New Features

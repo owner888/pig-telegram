@@ -13,7 +13,7 @@ use RuntimeException;
 use Throwable;
 
 /**
- * The two Bot API calls this package makes, to one chat: `sendMessage` and `sendDocument`.
+ * Sends and single-message changes always use the same configured chat.
  *
  * A file goes as a `file://` URI, which only a local Bot API server (`telegram-bot-api --local`)
  * takes: the server reads the file from its own disk, so a 2 GB APK never passes through PHP's
@@ -48,7 +48,7 @@ final class Telegram
         $ids = [];
 
         foreach (mb_str_split($text, self::MESSAGE_LIMIT) as $part) {
-            $ids[] = $this->call('sendMessage', ['chat_id' => $this->chatId, 'text' => $part], $signal);
+            $ids[] = $this->call('sendMessage', ['text' => $part], $signal);
         }
 
         return $ids;
@@ -62,13 +62,7 @@ final class Telegram
      */
     public function sendFile(string $path, string $caption = '', ?AbortSignal $signal = null): array
     {
-        $real = realpath($path);
-
-        if ($real === false || !is_file($real)) {
-            throw new RuntimeException("No such file: {$path}");
-        }
-
-        $fields = ['chat_id' => $this->chatId, 'document' => 'file://' . $real];
+        $fields = ['document' => self::document($path)];
         $fits = mb_strlen($caption) <= self::CAPTION_LIMIT;
 
         if ($caption !== '' && $fits) {
@@ -84,12 +78,64 @@ final class Telegram
         return $ids;
     }
 
-    /**
-     * @param array<string, string> $fields
-     * @return int the sent message's id
-     */
+    public function editText(int $messageId, string $text, ?AbortSignal $signal = null): int
+    {
+        if (trim($text) === '' || mb_strlen($text) > 4096) {
+            throw new RuntimeException('Editing requires a single nonblank message of at most 4096 characters');
+        }
+
+        return $this->call('editMessageText', ['message_id' => $messageId, 'text' => $text], $signal);
+    }
+
+    public function editCaption(int $messageId, string $caption, ?AbortSignal $signal = null): int
+    {
+        self::checkCaption($caption);
+
+        return $this->call('editMessageCaption', ['message_id' => $messageId, 'caption' => $caption], $signal);
+    }
+
+    // InputMediaDocument replaces the caption too. Never silently default it to empty.
+    public function replaceFile(int $messageId, string $path, string $caption, ?AbortSignal $signal = null): int
+    {
+        self::checkCaption($caption);
+
+        return $this->call('editMessageMedia', [
+            'message_id' => $messageId,
+            'media' => ['type' => 'document', 'media' => self::document($path), 'caption' => $caption],
+        ], $signal);
+    }
+
+    public function deleteMessage(int $messageId, ?AbortSignal $signal = null): int
+    {
+        return $this->call('deleteMessage', ['message_id' => $messageId], $signal);
+    }
+
+    private static function checkCaption(string $caption): void
+    {
+        if (mb_strlen($caption) > self::CAPTION_LIMIT) {
+            throw new RuntimeException('A caption must fit in 1024 characters; edits never send extra messages');
+        }
+    }
+
+    private static function document(string $path): string
+    {
+        $real = realpath($path);
+        if ($real === false || !is_file($real) || !is_readable($real)) {
+            throw new RuntimeException("No such file: {$path}");
+        }
+
+        return 'file://' . $real;
+    }
+
+    /** @param array<string, mixed> $fields */
     private function call(string $method, array $fields, ?AbortSignal $signal): int
     {
+        $target = $fields['message_id'] ?? null;
+        if ($target !== null && $target <= 0) {
+            throw new RuntimeException('Use a positive Telegram message ID');
+        }
+        $fields = ['chat_id' => $this->chatId] + $fields;
+
         try {
             $response = $this->http->send(new Request(
                 'POST',
@@ -105,7 +151,7 @@ final class Telegram
         $answer = json_decode($body, true);
 
         if (!is_array($answer)) {
-            throw new RuntimeException("Telegram {$method}: HTTP {$response->status}, not a Bot API answer: " . substr($body, 0, 200));
+            throw new RuntimeException("Telegram {$method}: HTTP {$response->status}, not a Bot API answer");
         }
 
         if (($answer['ok'] ?? false) !== true) {
@@ -116,7 +162,18 @@ final class Telegram
 
         $id = $answer['result']['message_id'] ?? null;
 
-        if (!is_int($id)) {
+        if ($method === 'deleteMessage') {
+            if (($answer['result'] ?? null) !== true) {
+                throw new RuntimeException('Telegram deleteMessage: deletion not confirmed');
+            }
+
+            return $target;
+        }
+
+        if ($target !== null && $id !== $target) {
+            throw new RuntimeException("Telegram {$method}: could not confirm the requested message ID");
+        }
+        if (!is_int($id) || $id <= 0) {
             throw new RuntimeException("Telegram {$method}: the answer has no message_id");
         }
 
@@ -134,12 +191,14 @@ final class Telegram
     {
         $unreached = $error instanceof SocketError && str_starts_with($error->getMessage(), 'Cannot connect');
 
-        if ($method !== 'sendDocument' || $unreached) {
+        if ($unreached || $method === 'sendMessage') {
             return $error;
         }
 
-        $message = "Telegram sendDocument: no answer from the Bot API server ({$error->getMessage()}). "
-            . 'The server may still be uploading the file, and it may yet appear in the chat: do not send it again before checking the chat.';
+        $message = "Telegram {$method}: no answer from the Bot API server. "
+            . ($method === 'sendDocument'
+                ? 'The server may still be uploading the file, and it may yet appear in the chat: do not send it again before checking the chat.'
+                : 'The change may still take effect. Check the chat before retrying.');
 
         return $error instanceof AbortError ? new AbortError($message, 0, $error) : new RuntimeException($message, 0, $error);
     }
